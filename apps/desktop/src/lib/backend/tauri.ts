@@ -2650,6 +2650,10 @@ export async function closeClientConnectionSession(connectionId: string, databas
   });
 }
 
+export async function executeOracleSessionBatch(connectionId: string, database: string, statements: string[], schema: string): Promise<QueryResult> {
+  return invoke("execute_oracle_session_batch", { connectionId, database, statements, schema });
+}
+
 export async function executeBatch(connectionId: string, database: string, statements: string[], schema?: string, timeoutSecs?: number, useTransaction?: boolean, boundStatements?: BlobBoundStatement[]): Promise<QueryResult> {
   return invoke("execute_batch", {
     connectionId,

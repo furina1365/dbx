@@ -584,6 +584,17 @@ fn query_session_database<'a>(database: &'a str, catalog: Option<&str>) -> Optio
 }
 
 #[tauri::command]
+pub async fn execute_oracle_session_batch(
+    state: State<'_, Arc<AppState>>,
+    connection_id: String,
+    database: String,
+    statements: Vec<String>,
+    schema: String,
+) -> Result<db::QueryResult, String> {
+    dbx_core::query::execute_oracle_session_batch(&state, &connection_id, &database, &statements, &schema).await
+}
+
+#[tauri::command]
 pub async fn execute_batch(
     state: State<'_, Arc<AppState>>,
     connection_id: String,

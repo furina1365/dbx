@@ -1434,6 +1434,9 @@ func (s *server) dispatch(method string, params map[string]json.RawMessage) (any
 			intParam(params, "timeoutSecs"),
 		)
 		return map[string]any{"plan": plan, "has_actual_stats": false}, false, err
+	case "execute_oracle_session_batch":
+		result, err := s.executeSessionBatch(params)
+		return result, false, err
 	case "execute_transaction":
 		result, err := s.executeTransaction(params)
 		return result, false, err
@@ -5127,6 +5130,56 @@ func restoreOracleCurrentSchema(conn *sql.Conn, schema string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	_, _ = conn.ExecContext(ctx, "ALTER SESSION SET CURRENT_SCHEMA = "+quoteIdentifier(schema))
+}
+
+// Oracle DDL commits implicitly. Pin the connection without wrapping the
+// statements in a transaction, and stop on the first error without reconnecting.
+func (s *server) executeSessionBatch(params map[string]json.RawMessage) (queryResult, error) {
+	if s.hasManualTransaction() {
+		return queryResult{}, errors.New("cannot execute a session batch during a manual transaction")
+	}
+	var payload struct {
+		Statements []string `json:"statements"`
+		Schema     string   `json:"schema"`
+	}
+	if err := decodeParams(params, &payload); err != nil {
+		return queryResult{}, err
+	}
+	db, err := s.requireDB()
+	if err != nil {
+		return queryResult{}, err
+	}
+	ctx, release := s.beginStatementContext()
+	defer release()
+	const stepTimeout = 15 * time.Second
+	setupCtx, cancelSetup := context.WithTimeout(ctx, stepTimeout)
+	defer cancelSetup()
+	conn, err := db.Conn(setupCtx)
+	if err != nil {
+		return queryResult{}, err
+	}
+	defer conn.Close()
+	if payload.Schema != "" {
+		if _, err := conn.ExecContext(setupCtx, "ALTER SESSION SET CURRENT_SCHEMA = "+quoteIdentifier(payload.Schema)); err != nil {
+			return queryResult{}, err
+		}
+	}
+	cancelSetup()
+	started := time.Now()
+	result := queryResult{Columns: []string{}, ColumnTypes: []string{}, Rows: [][]any{}}
+	for i, statement := range payload.Statements {
+		// Give CREATE its own deadline even if the preceding DROP was slow.
+		statementCtx, cancel := context.WithTimeout(ctx, stepTimeout)
+		res, err := conn.ExecContext(statementCtx, trimStatementSQL(statement))
+		cancel()
+		if err != nil {
+			return queryResult{}, fmt.Errorf("statement %d failed after %d completed: %w", i+1, i, err)
+		}
+		affected, _ := res.RowsAffected()
+		result.AffectedRows += affected
+	}
+	result.ExecutionTimeMS = time.Since(started).Milliseconds()
+	return result, nil
 }
 
 func (s *server) executeTransaction(params map[string]json.RawMessage) (queryResult, error) {

@@ -3199,6 +3199,7 @@ pub fn run() {
             commands::query::export_snapshot_result,
             commands::query::close_client_connection_session,
             commands::query::execute_batch,
+            commands::query::execute_oracle_session_batch,
             commands::query::execute_script,
             commands::query::execute_in_transaction,
             commands::query::execute_script_with_2pc,

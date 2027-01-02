@@ -798,6 +798,30 @@ fn execute_multi_response(
     Ok(response)
 }
 
+pub async fn execute_oracle_session_batch(
+    State(state): State<Arc<WebState>>,
+    headers: HeaderMap,
+    Json(req): Json<ExecuteBatchRequest>,
+) -> Result<Json<dbx_core::db::QueryResult>, AppError> {
+    let database = super::mcp_policy::resolve_database(&state, &headers, &req.connection_id, &req.database).await?;
+    for statement in &req.statements {
+        super::mcp_policy::ensure_sql(&state, &headers, &req.connection_id, &database, statement, false).await?;
+    }
+    if req.bound_statements.is_some() || req.use_transaction == Some(true) {
+        return Err(AppError::from("Oracle session batches cannot use transactions or BLOB binds.".to_owned()));
+    }
+    dbx_core::query::execute_oracle_session_batch(
+        &state.app,
+        &req.connection_id,
+        &database,
+        &req.statements,
+        req.schema.as_deref().unwrap_or_default(),
+    )
+    .await
+    .map(Json)
+    .map_err(AppError::from)
+}
+
 pub async fn execute_batch(
     State(state): State<Arc<WebState>>,
     headers: HeaderMap,

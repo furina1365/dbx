@@ -12922,5 +12922,13 @@ export default withEnglishFallback({
   },
   databaseLinks: {
     copyLink: "Yeni link kimi kopyala",
+    alterPrivilegeMissing: "Yoxlama zamanı {privilege} tapılmadı. Administratordan bu səlahiyyəti uyğun aktiv rola verməsini xahiş edin və yenidən cəhd edin.",
+    alterPrivilegePresent: "Yoxlama zamanı {privilege} tapıldı. Yeniləmə zamanı qüvvədə olan rolları və məhdudiyyətləri administratorla dəqiqləşdirin.",
+    alterPrivilegeUnknown: "Mövcud linki yeniləmək üçün {privilege} tələb olunur. Yeniləməni icra edən sessiyanın səlahiyyətlərini yoxlayın.",
+    rebuild: "Eyni adla yenidən yarat",
+    rebuildConfirm: "DBX {owner} / {name} linkini silib yeni parolla yenidən yaradacaq. Sorğular dayana bilər. Silinməni geri qaytarmaq olmur və yaratma uğursuz olsa, link itəcək. Bərpa üçün giriş məlumatlarını hazırlayın və təsdiq üçün linkin tam adını daxil edin.",
+    rebuildUnavailable: "Tərifi və ya səlahiyyətləri yoxlamaq mümkün olmadı. Yalnız ad münaqişəsi olmayan adi sabit istifadəçi linkləri yenidən yaradıla bilər.",
+    rebuildFailed: "Yenidən yaratma təsdiqlənmədi. Linki yoxlayın və silməni təkrarlamayın. Link yoxdursa, aşağıdakı tərifdə *** yerinə parolu yazıb linki yaradın.",
+    alterCopyHint: "Başqa ad istifadə edə bilirsinizsə, linki kopyalayın və nüsxəni sınayın. Parolu yenidən daxil edin. İlkin link və ona istinadlar dəyişmir.",
   },
 });

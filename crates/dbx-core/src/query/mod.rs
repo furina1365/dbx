@@ -6522,6 +6522,38 @@ pub async fn execute_statements(
     result
 }
 
+/// Oracle DDL commits independently. Never fall back to separate requests:
+/// a reconnect could redirect the second statement to a different database.
+pub async fn execute_oracle_session_batch(
+    state: &AppState,
+    connection_id: &str,
+    database: &str,
+    statements: &[String],
+    schema: &str,
+) -> Result<db::QueryResult, String> {
+    let db_type = connection_database_type(state, connection_id).await;
+    if db_type != Some(DatabaseType::Oracle) || schema.is_empty() || statements.is_empty() {
+        return Err("Expected an Oracle session, schema and statements.".into());
+    }
+    let pool_key = if database.is_empty() {
+        connection_id.to_owned()
+    } else {
+        state.get_or_create_pool(connection_id, Some(database)).await?
+    };
+    let pool = state.pool_handle(&pool_key).await;
+    let Some(PoolKind::Agent(client)) = pool.as_ref() else {
+        return Err("Oracle agent unavailable.".into());
+    };
+    check_read_only_for_connection_multi(state, &pool_key, statements).await?;
+    let params = serde_json::json!({ "schema": schema, "statements": statements });
+    let result = client.lock().await.call_typed_with_timeout("execute_oracle_session_batch", params, None).await;
+    if let Err(error) = &result {
+        discard_agent_pool_after_typed_error(state, &pool_key, client, error, RecoveryScope::UserOperation).await;
+    }
+    crate::object_cache::invalidate_for_statements(&state.storage, connection_id, statements, db_type).await;
+    result.map_err(|error| error.into_legacy_string())
+}
+
 /// Execute a batch, optionally on a single transaction.
 ///
 /// `use_transaction` is opt-in and only the structure editor sets it, for
@@ -11973,6 +12005,38 @@ for line in sys.stdin:
             .await;
 
         (state, dir, runtime)
+    }
+
+    #[tokio::test]
+    async fn oracle_session_batch_never_falls_back_to_individual_calls() {
+        let (state, dir, runtime) = query_agent_test_state(
+            DatabaseType::Oracle,
+            r#"import json, sys
+print(json.dumps({'ready': True}), flush=True)
+for line in sys.stdin:
+    req = json.loads(line)
+    response = {'jsonrpc': '2.0', 'id': req['id']}
+    if req['method'] == 'handshake':
+        response['result'] = {'protocolVersion': 2, 'agentProtocolVersion': 2, 'capabilities': ['multi_session']}
+    else:
+        with open(sys.argv[1], 'a') as calls:
+            calls.write(json.dumps(req) + '\n')
+        response['error'] = {'code': -1, 'message': 'unknown method: execute_oracle_session_batch'}
+    print(json.dumps(response), flush=True)
+"#,
+        )
+        .await;
+        let statements = ["DROP DATABASE LINK EXAMPLE".to_string(), "CREATE DATABASE LINK EXAMPLE".to_string()];
+        let result = execute_oracle_session_batch(&state, "conn-1", "", &statements, "APP").await;
+        let calls = std::fs::read_to_string(dir.join("calls.jsonl")).unwrap();
+        runtime.kill();
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
+        assert!(result.unwrap_err().contains("execute_oracle_session_batch"));
+        let request: serde_json::Value = serde_json::from_str(&calls).unwrap();
+        assert_eq!(request["method"], "execute_oracle_session_batch");
+        assert_eq!(request["params"]["schema"], "APP");
+        assert_eq!(request["params"]["statements"], serde_json::json!(statements));
     }
 
     #[tokio::test]

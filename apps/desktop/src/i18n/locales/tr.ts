@@ -12826,5 +12826,13 @@ export default withEnglishFallback({
   },
   databaseLinks: {
     copyLink: "Yeni bağlantı olarak kopyala",
+    alterPrivilegeMissing: "Denetimde {privilege} bulunamadı. Yöneticiden bu yetkiyi uygun bir etkin role vermesini isteyin ve yeniden deneyin.",
+    alterPrivilegePresent: "Denetimde {privilege} bulundu. Güncelleme sırasında geçerli olan rolleri ve kısıtlamaları yöneticiyle birlikte doğrulayın.",
+    alterPrivilegeUnknown: "Mevcut bağlantıyı güncellemek için {privilege} gerekir. Güncellemeyi çalıştıran oturumun yetkilerini kontrol edin.",
+    rebuild: "Aynı adla yeniden oluştur",
+    rebuildConfirm: "DBX, {owner} / {name} bağlantısını silip yeni parolayla yeniden oluşturacak. Sorgular kesilebilir. Silme geri alınamaz ve oluşturma başarısız olursa bağlantı kaybolur. Kurtarma bilgilerini hazırlayıp onaylamak için bağlantının tam adını girin.",
+    rebuildUnavailable: "Tanım veya yetkiler doğrulanamadı. Yalnızca ad çakışması olmayan normal sabit kullanıcılı bağlantılar yeniden oluşturulabilir.",
+    rebuildFailed: "Yeniden oluşturma doğrulanamadı. Bağlantıyı kontrol edin ve silmeyi tekrarlamayın. Bağlantı yoksa aşağıdaki tanımda *** yerine parolayı yazarak oluşturun.",
+    alterCopyHint: "Farklı bir ad kullanabiliyorsanız bağlantıyı kopyalayıp kopyayı test edin. Parolayı yeniden girin. Asıl bağlantı ve ona yapılan başvurular değişmez.",
   },
 });

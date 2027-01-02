@@ -1,4 +1,5 @@
 import type { DatabaseType, QueryResult } from "@/types/database";
+import { formatError, normalizeBackendError } from "@/lib/backend/errorUtils";
 
 export function supportsOracleDatabaseLinks(databaseType?: DatabaseType): boolean {
   return databaseType === "oracle" || databaseType === "oceanbase-oracle";
@@ -60,11 +61,21 @@ export function oracleDatabaseLinkName(name: string): string {
 }
 
 export function redactOracleDatabaseLinkError(error: unknown, secret: string): string {
-  let message = String(error);
+  let message = formatError(error);
   if (secret) message = message.replaceAll(secret, "[redacted]");
   // OceanBase may truncate the echoed SQL in the middle of a password, so
   // replacing only the complete input is insufficient.
   return message.replace(/(IDENTIFIED\s+BY\s+")[^"]*(?:"|$)/gi, '$1[redacted]"');
+}
+
+export function isOracleLinkPrivilegeError(error: unknown): boolean {
+  const backend = normalizeBackendError(error);
+  const diagnostics = backend?.diagnostics;
+  if (diagnostics?.category && diagnostics.category !== "sql") return false;
+  if (diagnostics?.stage && diagnostics.stage !== "execute") return false;
+  if (typeof diagnostics?.vendorCode === "number") return Math.abs(diagnostics.vendorCode) === 1031;
+  // Legacy drivers only supply text. Ignore codes inside echoed SQL.
+  return /^\s*(?:BackendErrorException:\s*)?ORA-01031\b/.test(formatError(error));
 }
 
 function oracleQuotedIdentifier(value: string, fromMetadata = false): string {
@@ -94,11 +105,15 @@ export function createOceanBaseDatabaseLinkSql(input: { name: string; public: bo
   return `CREATE ${input.public ? "PUBLIC " : ""}DATABASE LINK ${oracleDatabaseLinkName(input.name)} CONNECT TO ${oracleQuotedIdentifier(input.username)}@${oracleQuotedIdentifier(tenant, true)} IDENTIFIED BY "${input.password}" ${input.protocol} HOST '${input.host.replaceAll("'", "''")}'${cluster ? ` CLUSTER ${oracleQuotedIdentifier(cluster, true)}` : ""}`;
 }
 
+export function oracleDatabaseLinkAlterPrivilege(link: OracleDatabaseLink) {
+  return link.owner === "PUBLIC" ? "ALTER PUBLIC DATABASE LINK" : "ALTER DATABASE LINK";
+}
+
 export function alterOracleDatabaseLinkSql(link: OracleDatabaseLink, password: string): string {
   if (!link.username || !password || password.includes("\0") || password.includes("\r") || password.includes("\n") || password.includes('"')) {
     throw new Error("A fixed-user link and a password without double quotes or line breaks are required");
   }
-  return `ALTER ${link.owner === "PUBLIC" ? "PUBLIC " : ""}DATABASE LINK ${oracleDatabaseLinkName(link.name)} CONNECT TO ${oracleQuotedIdentifier(link.username, true)} IDENTIFIED BY "${password}"`;
+  return `${oracleDatabaseLinkAlterPrivilege(link)} ${oracleDatabaseLinkName(link.name)} CONNECT TO ${oracleQuotedIdentifier(link.username, true)} IDENTIFIED BY "${password}"`;
 }
 
 export function dropOracleDatabaseLinkSql(link: OracleDatabaseLink, databaseType?: DatabaseType): string {

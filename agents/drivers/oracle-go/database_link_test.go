@@ -2,6 +2,8 @@ package main
 
 import (
 	"database/sql/driver"
+	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 )
@@ -80,5 +82,26 @@ func TestOracleQualifiedLinkAndStarModifier(t *testing.T) {
 	got, err := rewriteOracleSelectSQL("SELECT ALL* FROM test_lobs@db", columns, false)
 	if err != nil || got != `SELECT ALL CASE WHEN "G" IS NULL THEN NULL ELSE '<ST_GEOMETRY>' END AS "G" FROM test_lobs@db` {
 		t.Fatalf("unexpected projection: %s (%v)", got, err)
+	}
+}
+
+func TestDatabaseLinkSessionBatch(t *testing.T) {
+	db, drv := openOracleDBMSOutputTestDB(t)
+	db.SetMaxIdleConns(0) // Separate pool checkouts must use different connections.
+	s := newServer()
+	s.db = db
+	params := map[string]json.RawMessage{
+		"statements": json.RawMessage(`["BEGIN NULL; END;", "CREATE DATABASE LINK DEMO USING 'XE'"]`),
+	}
+	if _, _, err := s.dispatch("execute_oracle_session_batch", params); err != nil {
+		t.Fatal(err)
+	}
+	if drv.openCount != 1 || len(drv.statements) != 2 || drv.statements[0] != "BEGIN NULL; END;" {
+		t.Fatalf("connections = %d, statements = %v", drv.openCount, drv.statements)
+	}
+	rejected := errors.New("precondition failed")
+	drv.scriptStatementError(rejected)
+	if _, _, err := s.dispatch("execute_oracle_session_batch", params); !errors.Is(err, rejected) || len(drv.statements) != 3 {
+		t.Fatalf("expected to stop before CREATE: err = %v, statements = %v", err, drv.statements)
 	}
 }

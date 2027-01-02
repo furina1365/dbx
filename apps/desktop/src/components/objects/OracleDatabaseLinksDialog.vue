@@ -4,7 +4,20 @@ import { useI18n } from "vue-i18n";
 import { useConnectionStore } from "@/stores/connectionStore";
 import * as api from "@/lib/backend/api";
 import { executeWithProductionSqlGuard } from "@/lib/database/productionExecutionGuard";
-import { alterOracleDatabaseLinkSql, createOracleDatabaseLinkSql, createOceanBaseDatabaseLinkSql, dropOracleDatabaseLinkSql, redactOracleDatabaseLinkError, testOracleDatabaseLinkSql, type OracleDatabaseLink } from "@/lib/database/oracleDatabaseLinks";
+import {
+  alterOracleDatabaseLinkSql,
+  createOracleDatabaseLinkSql,
+  createOceanBaseDatabaseLinkSql,
+  dropOracleDatabaseLinkSql,
+  isOracleLinkPrivilegeError,
+  oracleDatabaseLinkAlterPrivilege,
+  redactOracleDatabaseLinkError,
+  testOracleDatabaseLinkSql,
+  type OracleDatabaseLink,
+} from "@/lib/database/oracleDatabaseLinks";
+import { canRebuildOracleLink, oracleLinkPrivilegesSql, oracleLinkRebuildPlan } from "@/lib/database/oracleLinkRebuild";
+import { formatError } from "@/lib/backend/errorUtils";
+import { connectionConfigFingerprint } from "@/lib/connection/connectionDatabaseInfo";
 import { effectiveDatabaseTypeForConnection } from "@/lib/database/jdbcDialect";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -13,6 +26,10 @@ const props = defineProps<{ open: boolean; connectionId: string; database: strin
 const emit = defineEmits<{ "update:open": [boolean]; changed: [] }>();
 const { t } = useI18n();
 const store = useConnectionStore();
+const connectionIdentity = computed(() => {
+  const config = store.getConfig(props.connectionId);
+  return config && connectionConfigFingerprint(config);
+});
 const oceanbase = computed(() => effectiveDatabaseTypeForConnection(store.getConfig(props.connectionId)) === "oceanbase-oracle");
 const tenant = ref("");
 const protocol = ref<"OB" | "OCI">("OB");
@@ -24,6 +41,8 @@ const search = ref("");
 const busy = ref(false);
 const message = ref("");
 const error = ref("");
+const alterFailure = ref<{ privilege: string; hint: string; canRebuild?: boolean }>();
+const rebuild = ref<{ preview: string; confirmation: string; failed: boolean }>();
 const mode = ref<"create" | "alter" | "drop" | "">("");
 const linkName = ref("");
 const username = ref("");
@@ -37,22 +56,20 @@ onBeforeUnmount(() => {
   ++revision;
 });
 watch(
-  () => [props.open, props.connectionId, props.database, props.name, props.owner],
+  () => [props.open, props.connectionId, props.database, props.name, props.owner, connectionIdentity.value],
   () => {
     ++revision;
-    mode.value = "";
-    password.value = "";
+    resetForm();
     selected.value = undefined;
     links.value = [];
     sessionUser.value = "";
     busy.value = false;
-    error.value = "";
     message.value = "";
-    if (props.open) void reload();
+    if (props.open) void reload(props);
   },
   { immediate: true, flush: "sync" },
 );
-async function reload() {
+async function reload(target: { name?: string; owner?: string } | undefined = selected.value) {
   if (!props.open) return;
   const connectionId = props.connectionId,
     database = props.database;
@@ -66,7 +83,7 @@ async function reload() {
     if (requested !== revision) return;
     sessionUser.value = String(identity.rows[0]?.[0] || "");
     links.value = result;
-    selected.value = result.find((link) => link.name === (selected.value?.name || props.name) && link.owner === (selected.value?.owner || props.owner));
+    selected.value = target && result.find((link) => link.name === target.name && link.owner === target.owner);
   } catch (e) {
     if (requested === revision) error.value = String(e);
   } finally {
@@ -79,15 +96,113 @@ function pickLink(link: OracleDatabaseLink) {
   error.value = "";
   message.value = "";
 }
+function resetForm() {
+  mode.value = "";
+  password.value = "";
+  error.value = "";
+  alterFailure.value = undefined;
+  rebuild.value = undefined;
+}
 function copyLink() {
   const link = selected.value;
-  if (!link || oceanbase.value || busy.value || mode.value || !sessionUser.value) return;
+  if (!link || oceanbase.value || busy.value || (mode.value && !alterFailure.value) || !sessionUser.value) return;
+  resetForm();
   begin("create");
   // Metadata already contains the exact username. The create form folds bare
   // input to uppercase, so quote names that must survive that conversion.
   const user = link.username ?? "";
   username.value = !user || /^[A-Z][A-Z0-9_$#]*$/.test(user) ? user : '"' + user.replaceAll('"', '""') + '"';
   host.value = link.host ?? "";
+}
+async function diagnoseAlterFailure(link: OracleDatabaseLink) {
+  const privilege = oracleDatabaseLinkAlterPrivilege(link);
+  alterFailure.value = { privilege, hint: "databaseLinks.alterPrivilegeUnknown" };
+  // Keep the probe advisory. A pooled connection can have different enabled
+  // roles, and a late reply belongs only to this failed submission.
+  const failure = alterFailure.value;
+  const sql = oracleLinkPrivilegesSql(link);
+  try {
+    const result = await api.executeQuery(props.connectionId, props.database, sql, sessionUser.value, undefined, { maxRows: 1, timeoutSecs: 5 });
+    if (failure !== alterFailure.value || result.execution_error || result.rows[0]?.[0] !== sessionUser.value) return;
+    const count = String(result.rows[0][1]);
+    if (count === "0") failure.hint = "databaseLinks.alterPrivilegeMissing";
+    if (count === "1") failure.hint = "databaseLinks.alterPrivilegePresent";
+    failure.canRebuild = count === "0" && String(result.rows[0][2]) === "1" && store.getConfig(props.connectionId)?.db_type === "oracle" && canRebuildOracleLink(link, sessionUser.value);
+  } catch {
+    // A dictionary read failure must not replace the original Oracle error.
+  }
+}
+async function prepareRebuild() {
+  const link = selected.value;
+  if (!link || busy.value || !props.open || oceanbase.value || mode.value !== "alter" || !alterFailure.value?.canRebuild) return;
+  const requested = revision;
+  busy.value = true;
+  try {
+    const plan = oracleLinkRebuildPlan(link, sessionUser.value, password.value);
+    const result = await api.executeOracleSessionBatch(props.connectionId, props.database, [plan.preflight], sessionUser.value);
+    if (requested !== revision) return;
+    if (result.execution_error) throw result.error;
+    rebuild.value = { preview: plan.preview, confirmation: "", failed: false };
+    alterFailure.value = undefined;
+    error.value = "";
+  } catch {
+    if (requested === revision) error.value = t("databaseLinks.rebuildUnavailable");
+  } finally {
+    if (requested === revision) busy.value = false;
+  }
+}
+
+async function rebuildLink() {
+  const draft = rebuild.value,
+    link = selected.value;
+  if (!draft || draft.failed || !link || draft.confirmation !== link.name || mode.value !== "alter" || oceanbase.value || !sessionUser.value || busy.value || !props.open) return;
+  const requested = revision,
+    connectionId = props.connectionId,
+    database = props.database,
+    user = sessionUser.value,
+    secret = password.value;
+  let dispatched = false;
+  busy.value = true;
+  error.value = "";
+  try {
+    const connection = store.getConfig(connectionId);
+    if (connection?.db_type !== "oracle") throw new Error("Database link target changed");
+    const plan = oracleLinkRebuildPlan(link, user, secret);
+    const result = await executeWithProductionSqlGuard({
+      connection,
+      database,
+      source: t("tree.databaseLinks"),
+      sql: plan.preview,
+      execute: () => {
+        if (requested !== revision || !props.open || draft !== rebuild.value || plan.preview !== draft.preview) throw new Error("Database link target changed");
+        // One dispatch and one confirmation. Oracle commits DDL independently.
+        dispatched = true;
+        return api.executeOracleSessionBatch(connectionId, database, [plan.guardedDrop, plan.create], user);
+      },
+    });
+    if (requested !== revision || !dispatched) return;
+    if (!result || result.execution_error) throw result?.error;
+    resetForm();
+    message.value = t("databaseLinks.saved");
+    emit("changed");
+    await reload();
+  } catch (e) {
+    if (requested !== revision) return;
+    if (!dispatched) {
+      error.value = redactOracleDatabaseLinkError(e, secret);
+      return;
+    }
+    // Neither a transport error nor a failed batch proves the old link is
+    // still there. Never offer to replay DROP after losing the receipt.
+    password.value = "";
+    draft.failed = true;
+    draft.preview = oracleLinkRebuildPlan(link, user, "***").maskedCreate;
+    selected.value = undefined;
+    emit("changed");
+    await reload();
+  } finally {
+    if (requested === revision) busy.value = false;
+  }
 }
 function begin(next: "create" | "alter" | "drop") {
   if (mode.value || busy.value || !sessionUser.value || !props.open || (next === "alter" && oceanbase.value)) return;
@@ -111,23 +226,27 @@ async function execute(sql: string) {
     database = props.database,
     schema = sessionUser.value,
     requested = revision;
-  return executeWithProductionSqlGuard({
+  const result = await executeWithProductionSqlGuard({
     connection: store.getConfig(connectionId),
     database,
-    sql,
+    sql: password.value ? sql.replaceAll(`IDENTIFIED BY "${password.value}"`, 'IDENTIFIED BY "***"') : sql,
     source: t("tree.databaseLinks"),
     execute: () => {
       if (requested !== revision || !props.open) throw new Error("Database link target changed");
       return api.executeQuery(connectionId, database, sql, schema, undefined, { maxRows: 1, timeoutSecs: 15 });
     },
   });
+  if (result?.execution_error) throw result.error ?? new Error(String(result.rows[0]?.[0] || t("common.failed")));
+  return result;
 }
 async function save() {
   if (busy.value || !props.open || !sessionUser.value) return;
+  if (rebuild.value) return rebuildLink();
   const requested = revision,
     secret = password.value;
   busy.value = true;
   error.value = "";
+  alterFailure.value = undefined;
   try {
     const sql =
       mode.value === "create"
@@ -142,13 +261,18 @@ async function save() {
     if (!sql) return;
     const result = await execute(sql);
     if (requested !== revision || result === undefined) return;
-    mode.value = "";
-    password.value = "";
+    // Never leave Test pointing at the original after creating a replacement.
+    // If Oracle expanded the name with a domain, require an explicit selection.
+    const created = mode.value === "create" && !oceanbase.value ? { name: linkName.value.trim().toUpperCase(), owner: publicLink.value ? "PUBLIC" : sessionUser.value } : undefined;
+    if (created) selected.value = undefined;
+    resetForm();
     message.value = t("databaseLinks.saved");
     emit("changed");
-    await reload();
+    await reload(created);
   } catch (e) {
-    if (requested === revision) error.value = redactOracleDatabaseLinkError(e, secret);
+    if (requested !== revision) return;
+    error.value = redactOracleDatabaseLinkError(e, secret);
+    if (mode.value === "alter" && selected.value && !oceanbase.value && isOracleLinkPrivilegeError(e)) void diagnoseAlterFailure(selected.value);
   } finally {
     if (requested === revision) busy.value = false;
   }
@@ -164,7 +288,7 @@ async function test() {
     if (requested !== revision || result === undefined) return;
     message.value = t("databaseLinks.testSuccess");
   } catch (e) {
-    if (requested === revision) error.value = String(e);
+    if (requested === revision) error.value = formatError(e);
   } finally {
     if (requested === revision) busy.value = false;
   }
@@ -179,7 +303,7 @@ async function test() {
       >
       <div class="flex gap-2">
         <Input v-model="search" :placeholder="t('databaseLinks.search')" :aria-label="t('databaseLinks.search')" />
-        <Button variant="outline" :disabled="busy || !!mode" @click="reload">{{ t("common.refresh") }}</Button>
+        <Button variant="outline" :disabled="busy || !!mode" @click="reload()">{{ t("common.refresh") }}</Button>
         <Button :disabled="busy || !!mode || !sessionUser" @click="begin('create')">{{ t("databaseLinks.create") }}</Button>
       </div>
       <div class="max-h-64 overflow-auto border rounded-md">
@@ -238,23 +362,25 @@ async function test() {
             </template>
             <label class="flex items-center gap-2 text-sm"><input v-model="publicLink" type="checkbox" />{{ t(oceanbase ? "databaseLinks.oceanbasePublic" : "databaseLinks.public") }}</label>
           </template>
-          <p v-if="mode === 'alter'" class="text-sm">{{ t("databaseLinks.alterHint", { name: selected?.name }) }}</p>
-          <label v-if="mode !== 'drop'" class="block text-sm">{{ t("databaseLinks.password") }}<Input v-model="password" type="password" required autocomplete="new-password" /></label>
-          <p v-else class="text-sm">{{ t("databaseLinks.dropConfirm", { name: selected?.name, owner: selected?.owner }) }}</p>
+          <template v-if="rebuild">
+            <p role="alert" class="sm:col-span-2 text-sm text-destructive">{{ rebuild.failed ? t("databaseLinks.rebuildFailed") : t("databaseLinks.rebuildConfirm", { name: selected?.name, owner: selected?.owner }) }}</p>
+            <pre class="sm:col-span-2 whitespace-pre-wrap break-all rounded-md bg-muted p-2 text-xs">{{ rebuild.preview }}</pre>
+            <label v-if="!rebuild.failed" class="block text-sm">{{ t("databaseLinks.name") }}<Input v-model="rebuild.confirmation" required autocomplete="off" /></label>
+          </template>
+          <p v-else-if="mode === 'alter'" class="text-sm">{{ t("databaseLinks.alterHint", { name: selected?.name }) }}</p>
+          <label v-if="mode !== 'drop' && !rebuild?.failed" class="block text-sm">{{ t("databaseLinks.password") }}<Input v-model="password" type="password" required autocomplete="new-password" /></label>
+          <p v-if="mode === 'drop'" class="text-sm">{{ t("databaseLinks.dropConfirm", { name: selected?.name, owner: selected?.owner }) }}</p>
         </fieldset>
+        <div v-if="alterFailure" class="space-y-2 rounded-md bg-muted p-3 text-sm">
+          <p role="status">{{ t(alterFailure.hint, { privilege: alterFailure.privilege }) }}</p>
+          <Button v-if="alterFailure.canRebuild" type="button" variant="outline" :disabled="busy" @click="prepareRebuild">{{ t("databaseLinks.rebuild") }}…</Button>
+          <p>{{ t("databaseLinks.alterCopyHint") }}</p>
+          <Button type="button" variant="outline" :disabled="busy" @click="copyLink">{{ t("databaseLinks.copyLink") }}</Button>
+        </div>
         <div class="flex flex-wrap items-center justify-end gap-2">
           <p v-if="error" role="alert" class="min-w-0 flex-auto basis-64 text-sm text-destructive whitespace-pre-wrap break-all">{{ error }}</p>
-          <Button
-            type="button"
-            variant="outline"
-            :disabled="busy"
-            @click="
-              mode = '';
-              password = '';
-              error = '';
-            "
-            >{{ t("common.cancel") }}</Button
-          ><Button type="submit" :disabled="busy" :variant="mode === 'drop' ? 'destructive' : 'default'">{{ t(mode === "drop" ? "common.delete" : "common.save") }}</Button>
+          <Button type="button" variant="outline" :disabled="busy" @click="resetForm">{{ t(rebuild?.failed ? "common.close" : "common.cancel") }}</Button>
+          <Button v-if="!rebuild?.failed" type="submit" :disabled="busy || (!!rebuild && rebuild.confirmation !== selected?.name)" :variant="mode === 'drop' || rebuild ? 'destructive' : 'default'">{{ t(rebuild ? "databaseLinks.rebuild" : mode === "drop" ? "common.delete" : "common.save") }}</Button>
         </div>
       </form>
       <p v-if="busy" role="status" class="text-sm text-muted-foreground">{{ t("common.loading") }}</p>
